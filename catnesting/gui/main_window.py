@@ -860,6 +860,14 @@ class MainWindow(QMainWindow):
         a = QAction("Снять выделение", self)
         a.triggered.connect(lambda: self.canvas.clear_selection())
         m.addAction(a)
+        m.addSeparator()
+        a = QAction("Снять текстуру со всех деталей (все материалы)", self)
+        a.setToolTip("У всех деталей всех материалов выключается «Текст.»: их можно вращать на 90° свободно")
+        a.triggered.connect(lambda: self.set_grain_all(False, True))
+        m.addAction(a)
+        a = QAction("Включить текстуру у всех деталей (все материалы)", self)
+        a.triggered.connect(lambda: self.set_grain_all(True, True))
+        m.addAction(a)
 
         m = mb.addMenu("Вид")
         for a in (self.act_parts, self.act_sheet, self.act_fit, self.act_labels):
@@ -1167,12 +1175,26 @@ class MainWindow(QMainWindow):
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.ExtendedSelection)
         hh = self.table.horizontalHeader()
-        hh.setSectionResizeMode(QHeaderView.Fixed)
+        hh.setSectionResizeMode(QHeaderView.Interactive)             # ширину колонок можно тянуть мышью
         hh.setSectionResizeMode(COL_NAME, QHeaderView.Stretch)      # название занимает всё свободное место
         hh.setMinimumSectionSize(24)
+        hh.setSectionsMovable(True)                                  # колонки можно переставлять
+        hh.setSectionsClickable(True)
         for col, cw in ((COL_ON, 34), (COL_NUM, 34), (COL_QTY, 132), (COL_SIZE, 104), (COL_ROT, 110), (COL_GRAIN, 52), (COL_KIT, 56)):
             self.table.setColumnWidth(col, cw)
         hh.setStretchLastSection(False)
+        try:
+            st = QSettings("CatNesting", "CatNesting").value("table_header")
+            if st:
+                hh.restoreState(st)
+                hh.setSectionResizeMode(COL_NAME, QHeaderView.Stretch)
+        except Exception:  # noqa: BLE001
+            pass
+        hh.sectionResized.connect(self._save_header)
+        hh.sectionMoved.connect(self._save_header)
+        hh.sectionClicked.connect(self._on_header_click)
+        self.table.horizontalHeaderItem(COL_GRAIN).setToolTip(
+            "У детали есть направление текстуры.\nКлик по заголовку — снять/включить у всех деталей этого материала.")
         self.table.setWordWrap(False)
         self.table.setTextElideMode(Qt.ElideMiddle)
         self.table.itemChanged.connect(self._on_item_changed)
@@ -2187,6 +2209,25 @@ class MainWindow(QMainWindow):
         used = {g.block for _sf, g in self.entries if g.block}
         for n in [n for n in bl if n not in used]:
             del bl[n]
+
+    def _save_header(self, *_a):
+        try:
+            QSettings("CatNesting", "CatNesting").setValue("table_header", self.table.horizontalHeader().saveState())
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_header_click(self, col: int):
+        if col == COL_GRAIN:
+            idx = self._tab_idx()
+            self.set_grain_all(not any(self.entries[k][1].grain for k in idx), False)
+
+    def set_grain_all(self, on: bool, every_material: bool):
+        """Включает/снимает «Текст.» у деталей текущего материала или у всех материалов."""
+        idx = range(len(self.entries)) if every_material else self._tab_idx()
+        for k in idx:
+            self.entries[k][1].grain = on
+        self._fill_table()
+        self.statusBar().showMessage(T("Текстура включена у деталей") if on else T("Текстура снята с деталей"))
 
     def _on_share(self, v: int):
         self.project.parts_share = v

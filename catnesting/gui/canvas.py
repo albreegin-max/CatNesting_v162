@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import weakref
 
 import numpy as np
 from PySide6.QtCore import QPointF, Qt, Signal
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QPixmap
-from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QKeySequence, QPainter, QPainterPath, QPen,
+from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont, QKeySequence, QPainter, QPainterPath, QPen,
                            QPolygonF, QTransform)
 from PySide6.QtWidgets import (QGraphicsLineItem, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene,
                                QGraphicsSimpleTextItem, QGraphicsView, QInputDialog, QMenu, QStyle,
@@ -21,13 +22,24 @@ from ..core.model import Part, PartGroup
 from ..core.numbering import label_spot
 from ..nesting.engine import _densify, _in_solid
 from ..core.snaps import SheetGeometry, clip_line, guide_line, nearest_chord, nearest_snap
+from . import theme
 from .i18n import T
 
 
 def _palette(i: int) -> QColor:
+    """Спокойная подложка детали: едва заметный оттенок (различать детали помогает штриховка)."""
     c = QColor()
-    c.setHsv((i * 47) % 360, 110, 235)
+    c.setHsv((i * 47) % 360, 26, 242)
+    c.setAlpha(150)
     return c
+
+
+def _hatch(i: int) -> QBrush:
+    """Штриховка детали: тонкие бледные линии, направление чередуется — соседние детали не сливаются."""
+    c = QColor()
+    c.setHsv((i * 47) % 360, 90, 150)
+    c.setAlpha(110)
+    return QBrush(c, Qt.BDiagPattern if i % 2 == 0 else Qt.FDiagPattern)
 
 
 # ----------------------------------------------------- построение путей (один раз на деталь)
@@ -136,6 +148,13 @@ def _dense_local(part: Part) -> np.ndarray:
 
 
 class PartItem(QGraphicsPathItem):
+    hatch = None
+
+    def paint(self, painter, option, widget=None):
+        super().paint(painter, option, widget)
+        if self.hatch is not None:
+            painter.fillPath(self.path(), self.hatch)
+
     def __init__(self, part: Part, group_index: int, path: QPainterPath):
         super().__init__(path)
         self.part = part
@@ -159,14 +178,18 @@ class SheetItem(QGraphicsPathItem):
         self.setFlag(QGraphicsItem.ItemIsSelectable, True)
         self.setCacheMode(QGraphicsItem.DeviceCoordinateCache)   # при сдвиге листа деталь не перерисовывается заново
 
+    hatch = None
+
     def paint(self, painter, option, widget=None):
         opt = QStyleOptionGraphicsItem(option)
         opt.state &= ~QStyle.State_Selected
         super().paint(painter, opt, widget)
+        if self.hatch is not None:
+            painter.fillPath(self.path(), self.hatch)
         if self.isSelected():
-            pen = QPen(QColor(20, 110, 255))
+            pen = QPen(QColor(70, 130, 220))
             pen.setCosmetic(True)
-            pen.setWidthF(3.0)
+            pen.setWidthF(2.0)
             painter.setPen(pen)
             painter.setBrush(Qt.NoBrush)
             painter.drawPath(self.path())
@@ -184,6 +207,7 @@ class Canvas(QGraphicsView):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._hist: dict = {}                # id листа -> (ссылка на лист, undo, redo)
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
         self.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
@@ -229,6 +253,7 @@ class Canvas(QGraphicsView):
     # ------------------------------------------------------------ показ деталей
     def show_groups(self, groups: list[PartGroup]):
         self._groups = groups
+        self._save_hist()
         self._sheet = None
         self.setDragMode(QGraphicsView.ScrollHandDrag)
         self._reset_scene()
@@ -246,11 +271,41 @@ class Canvas(QGraphicsView):
         self.refresh_styles()
         self.fit_all()
 
+    def _save_hist(self):
+        """Запоминает цепочку правок открытого листа: у каждого листа своя история отмены/возврата."""
+        sh = self._sheet
+        if sh is None:
+            return
+        if not self._undo and not self._redo:
+            self._hist.pop(id(sh), None)
+            return
+        k = id(sh)
+        try:
+            ref = weakref.ref(sh, lambda _r, kk=k: self._hist.pop(kk, None))
+        except TypeError:
+            ref = (lambda s_=sh: s_)
+        self._hist[k] = (ref, self._undo, self._redo)
+
+    def _load_hist(self, sheet):
+        e = self._hist.get(id(sheet))
+        if e is not None and e[0]() is sheet:
+            self._undo, self._redo = e[1], e[2]
+        else:
+            self._undo, self._redo = [], []
+        self.history_changed.emit()
+
     def _reset_scene(self):
-        self._scene.clear()
-        self._labels.clear()
+        self._save_hist()
+        self._sitems = []                    # сначала забываем детали: clear() шлёт «выбор изменился» уже по удалённым объектам
         self._items.clear()
-        self._sitems = []
+        self._guard = True
+        self._scene.blockSignals(True)
+        try:
+            self._scene.clear()
+        finally:
+            self._scene.blockSignals(False)
+            self._guard = False
+        self._labels.clear()
         self._undo = []
         self._redo = []
         self._bad = set()
@@ -276,6 +331,8 @@ class Canvas(QGraphicsView):
 
     def _add_label(self, text, x, y):
         lab = QGraphicsSimpleTextItem(text)
+        if theme.TECH_FONT:
+            lab.setFont(QFont(theme.TECH_FONT, 9))
         lab.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
         lab.setPos(x, -y)
         lab.setVisible(self._labels_on)
@@ -292,6 +349,7 @@ class Canvas(QGraphicsView):
         self._groups = []
         self._reset_scene()
         self._sheet = sheet
+        self._load_hist(sheet)
         self._need = need
         self.setDragMode(QGraphicsView.RubberBandDrag)      # выбор рамкой; двигать лист — средней кнопкой
         sheet_rect = QGraphicsRectItem(0, -sheet.height, sheet.width, sheet.height)
@@ -328,7 +386,8 @@ class Canvas(QGraphicsView):
         self.fit_all()
         self._update_grid()
         self.info.emit("Правка: щелчок или рамка — выбрать, Shift+щелчок — добавить, перетаскивание — переместить, "
-                       "стрелки — сдвиг на шаг, Пробел — повернуть, правая кнопка — все остальные действия.")
+                       "стрелки — сдвиг на шаг, Пробел — повернуть, правая кнопка — все остальные действия. "
+                       "Деталь не заходит на соседние ближе зазора и фрезы; Alt — двигать без ограничения.")
 
     def _build_items(self):
         """Создаёт графику деталей листа заново (после копирования, удаления, отмены)."""
@@ -346,6 +405,7 @@ class Canvas(QGraphicsView):
             tr = scene_transform(p.matrix)
             item = SheetItem(k, p, tr.map(outline))
             item.setBrush(QBrush(_palette(p.group_index)))
+            item.hatch = _hatch(p.group_index)
             if not extras.isEmpty():
                 ch = QGraphicsPathItem(tr.map(extras), item)
                 self._style_extras(ch)
@@ -379,18 +439,18 @@ class Canvas(QGraphicsView):
         p = it.placed
         bad = it.idx in self._bad
         if bad:
-            pen = QPen(QColor(230, 30, 30))
-            pen.setWidthF(2.6)
+            pen = QPen(QColor(205, 70, 62))
+            pen.setWidthF(1.8)
         elif p.frozen:
-            pen = QPen(QColor(40, 90, 230))
-            pen.setWidthF(2.4)
+            pen = QPen(QColor(70, 110, 200))
+            pen.setWidthF(1.5)
             pen.setStyle(Qt.DashLine)
         elif p.lock_rot:
-            pen = QPen(QColor(235, 130, 20))
-            pen.setWidthF(2.0)
+            pen = QPen(QColor(205, 130, 50))
+            pen.setWidthF(1.4)
         else:
-            pen = QPen(QColor(40, 40, 40))
-            pen.setWidthF(1.2)
+            pen = QPen(QColor(58, 64, 74))
+            pen.setWidthF(0.8)
         pen.setCosmetic(True)
         it.setPen(pen)
 
@@ -400,14 +460,15 @@ class Canvas(QGraphicsView):
             return
         for it in self._items:
             g = self._groups[it.group_index]
-            pen = QPen(QColor(40, 40, 40) if g.enabled else QColor(150, 150, 150))
+            pen = QPen(QColor(58, 64, 74) if g.enabled else QColor(150, 150, 150))
             pen.setCosmetic(True)
-            pen.setWidthF(1.2)
+            pen.setWidthF(0.8)
             if not g.enabled:
                 pen.setStyle(Qt.DashLine)
             it.setPen(pen)
             col = _palette(it.group_index) if g.enabled else QColor(225, 225, 225)
             it.setBrush(QBrush(col))
+            it.hatch = _hatch(it.group_index) if g.enabled else None
 
     def set_labels_visible(self, on: bool):
         self._labels_on = on
@@ -849,6 +910,12 @@ class Canvas(QGraphicsView):
     def _on_selection(self):
         if self._guard:
             return
+        try:
+            self._on_selection_impl()
+        except RuntimeError:                 # объект Qt уже удалён (смена материала/листа) — выбор неактуален
+            pass
+
+    def _on_selection_impl(self):
         if self._sheet is not None:
             sel = [it for it in self._sitems if it.isSelected()]
             gids = {it.placed.gid for it in sel if it.placed.gid}
@@ -910,6 +977,85 @@ class Canvas(QGraphicsView):
         elif st > 0:
             dy = round((y0 + dy) / st) * st - y0
         return dx, dy
+
+    constrain_drag = True
+
+    def _drag_ctx(self, ids) -> dict:
+        sh = self._sheet
+        ids = set(ids)
+        bbs = np.array([sh.placed[i].bbox for i in ids])
+        others = [(b.bbox, cKDTree(self._world_pts(j)), self._loops_world(j))
+                  for j, b in enumerate(sh.placed) if j not in ids]
+        return {"pts": np.vstack([self._world_pts(i) for i in ids]),
+                "loops": [self._loops_world(i) for i in ids],
+                "bb": (bbs[:, 0].min(), bbs[:, 1].min(), bbs[:, 2].max(), bbs[:, 3].max()),
+                "others": others}
+
+    def _drag_valid(self, c: dict, dx: float, dy: float) -> bool:
+        """Можно ли поставить перетаскиваемые детали со сдвигом (dx, dy): в границах листа и не ближе зазора+фрезы к соседям."""
+        sh = self._sheet
+        need = self._need
+        x0, y0, x1, y1 = c["bb"]
+        m, eps = sh.margin, 0.01
+        if (x0 + dx < m - eps or y0 + dy < m - eps or x1 + dx > sh.width - m + eps or y1 + dy > sh.height - m + eps):
+            return False
+        sh_pts = None
+        for bb, tree, loops in c["others"]:
+            if bb[0] > x1 + dx + need or bb[2] < x0 + dx - need or bb[1] > y1 + dy + need or bb[3] < y0 + dy - need:
+                continue
+            if sh_pts is None:
+                sh_pts = c["pts"] + np.array([dx, dy])
+            d, _ = tree.query(sh_pts)
+            if float(d.min()) < need - 0.05:
+                return False
+            for lm in c["loops"]:
+                moved = [lp + np.array([dx, dy]) for lp in lm]
+                if _in_solid(moved[0][0], loops) or _in_solid(loops[0][0], moved):
+                    return False
+        return True
+
+    def _constrain_drag(self, d: dict, dx: float, dy: float):
+        """Не даёт детали «провалиться» в соседнюю: останавливается на расстоянии зазор+фреза и скользит вдоль препятствия."""
+        if "ctx" not in d:
+            d["ctx"] = self._drag_ctx(d["ids"])
+            d["free"] = not self._drag_valid(d["ctx"], 0.0, 0.0)      # уже есть наложение — не мешаем исправить
+            d["last"] = (0.0, 0.0)
+        if d["free"]:
+            return dx, dy
+        c = d["ctx"]
+
+        def ok(a, b):
+            return self._drag_valid(c, a, b)
+
+        step = max(self._need * 0.5, 2.0)
+
+        def seg(p, q):
+            dist = math.hypot(q[0] - p[0], q[1] - p[1])
+            n = max(1, int(dist / step) + 1)
+            prev = 0.0
+            for k in range(1, n + 1):
+                t = k / n
+                if not ok(p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t):
+                    lo, hi = prev, t
+                    for _ in range(12):
+                        mid = (lo + hi) / 2
+                        if ok(p[0] + (q[0] - p[0]) * mid, p[1] + (q[1] - p[1]) * mid):
+                            lo = mid
+                        else:
+                            hi = mid
+                    return (p[0] + (q[0] - p[0]) * lo, p[1] + (q[1] - p[1]) * lo)
+                prev = t
+            return q
+
+        if ok(dx, dy):
+            d["last"] = (dx, dy)
+            return dx, dy
+        p = d["last"] if ok(*d["last"]) else (0.0, 0.0)
+        p = seg(p, (dx, dy))
+        p = seg(p, (dx, p[1]))                                      # скольжение вдоль препятствия
+        p = seg(p, (p[0], dy))
+        d["last"] = p
+        return p
 
     def _end_drag(self, apply: bool):
         d = self._drag
@@ -1240,6 +1386,8 @@ class Canvas(QGraphicsView):
                 return
             d["moved"] = True
             dx, dy = self._snap_delta(d["ids"], dx, dy)
+            if not (e.modifiers() & Qt.AltModifier) and self.constrain_drag:
+                dx, dy = self._constrain_drag(d, dx, dy)
             d["dx"], d["dy"] = dx, dy
             for i in d["ids"]:
                 self._sitems[i].setPos(dx, -dy)
