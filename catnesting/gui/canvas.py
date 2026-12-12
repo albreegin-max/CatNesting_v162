@@ -248,6 +248,8 @@ class Canvas(QGraphicsView):
         self.viewport().setMouseTracking(True)
         self._guard = False
         self._drag = None
+        self._rb_start = None
+        self.setRubberBandSelectionMode(Qt.IntersectsItemShape)
         self._scene.selectionChanged.connect(self._on_selection)
 
     # ------------------------------------------------------------ показ деталей
@@ -386,7 +388,7 @@ class Canvas(QGraphicsView):
         self.fit_all()
         self._update_grid()
         self.info.emit("Правка: щелчок или рамка — выбрать, Shift+щелчок — добавить, перетаскивание — переместить, "
-                       "стрелки — сдвиг на шаг, Пробел — повернуть, правая кнопка — все остальные действия. "
+                       "Shift/Ctrl при перетаскивании — строго по одной оси, стрелки — сдвиг на шаг, Пробел — повернуть на 90° по часовой, правая кнопка — все остальные действия. "
                        "Деталь не заходит на соседние ближе зазора и фрезы; Alt — двигать без ограничения.")
 
     def _build_items(self):
@@ -595,10 +597,16 @@ class Canvas(QGraphicsView):
         p = it.placed
         outline, extras = part_paths(p.part)
         tr = scene_transform(p.matrix)
+        it.setCacheMode(QGraphicsItem.NoCache)          # сбрасываем кэш картинки: иначе после поворота деталь может «пропасть»
+        it.setPos(0, 0)
         it.setPath(tr.map(outline))
+        it.setCacheMode(QGraphicsItem.DeviceCoordinateCache)
+        it.update()
         if it.extras_item is not None:
             it.extras_item.setPath(tr.map(extras))
         self._place_label(it)
+        if it.label is not None:
+            it.label.setVisible(self._labels_on)
 
     def _new_bbox(self, p) -> tuple:
         poly = apply_mat(p.matrix, p.part.outer.polygon)
@@ -627,7 +635,20 @@ class Canvas(QGraphicsView):
         msg += f" Внимание: конфликтов с соседями или краем листа — {bad} (красные)." if bad else " Конфликтов нет."
         self.changed.emit(msg)
 
-    def _apply(self, ids, mats: dict, what: str, autolock: bool = False):
+    def _inside_shift(self, ids) -> tuple:
+        """Сдвиг, возвращающий выбранные детали (как единое целое) в рабочее поле листа, если после поворота они вышли."""
+        sh = self._sheet
+        bb = np.array([sh.placed[i].bbox for i in ids])
+        x0, y0, x1, y1 = bb[:, 0].min(), bb[:, 1].min(), bb[:, 2].max(), bb[:, 3].max()
+        m = sh.margin
+        dx = dy = 0.0
+        if x1 - x0 <= sh.width - 2 * m:
+            dx = max(m - x0, 0.0) + min(sh.width - m - x1, 0.0)
+        if y1 - y0 <= sh.height - 2 * m:
+            dy = max(m - y0, 0.0) + min(sh.height - m - y1, 0.0)
+        return dx, dy
+
+    def _apply(self, ids, mats: dict, what: str, autolock: bool = False, keep_inside: bool = False):
         ids = self._free_ids(ids)
         if not ids:
             return
@@ -635,6 +656,14 @@ class Canvas(QGraphicsView):
         for i in ids:
             p = self._sheet.placed[i]
             p.matrix = mats[i] @ p.matrix
+        if keep_inside:                                  # поворот/отражение не должны выбрасывать деталь за лист
+            dx, dy = self._inside_shift(ids)
+            if dx or dy:
+                t = mat_translate(dx, dy)
+                for i in ids:
+                    self._sheet.placed[i].matrix = t @ self._sheet.placed[i].matrix
+        for i in ids:
+            p = self._sheet.placed[i]
             self._sync_angle(p)
             p.bbox = self._new_bbox(p)
             if autolock:
@@ -676,7 +705,7 @@ class Canvas(QGraphicsView):
             return
         ids = self._free_ids(self._need_sel())
         if ids:
-            self._apply(ids, self._about_pivot(ids, mat_rotate(math.radians(deg))), f"Поворот на {deg:g}°", True)
+            self._apply(ids, self._about_pivot(ids, mat_rotate(math.radians(deg))), f"Поворот на {abs(deg):g}° " + ("по часовой" if deg < 0 else "против часовой"), True, True)
 
     def mirror_selected(self, axis: str):
         """axis 'x' — отражение лево↔право (относительно вертикальной оси), 'y' — верх↔низ."""
@@ -685,7 +714,7 @@ class Canvas(QGraphicsView):
         ids = self._free_ids(self._need_sel())
         if ids:
             lin = np.diag([-1.0, 1.0, 1.0]) if axis == "x" else np.diag([1.0, -1.0, 1.0])
-            self._apply(ids, self._about_pivot(ids, lin), "Отражение по " + ("X" if axis == "x" else "Y"), True)
+            self._apply(ids, self._about_pivot(ids, lin), "Отражение по " + ("X" if axis == "x" else "Y"), True, True)
 
     def move_selected(self, dx: float, dy: float):
         if self._sheet is None:
@@ -1338,8 +1367,9 @@ class Canvas(QGraphicsView):
                 self._geo = None
                 return
             it = self._sheet_item_at(e.position().toPoint())
-            if it is not None and e.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier):
-                self._toggle_with_group(it)
+            multi = bool(e.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier))
+            if it is not None and multi and not it.isSelected():
+                self._toggle_with_group(it)               # Shift/Ctrl+щелчок по невыбранной — добавить в выбор
                 return
             if it is not None:
                 if not it.isSelected():
@@ -1348,9 +1378,12 @@ class Canvas(QGraphicsView):
                 ids = self.selected_indices()
                 sp = self.mapToScene(e.position().toPoint())
                 labels = {i: (self._sitems[i].label.pos().x(), self._sitems[i].label.pos().y()) for i in ids}
+                # при зажатом Shift/Ctrl деталь тянется строго по одной оси; щелчок без движения по выбранной — снять выбор
                 self._drag = {"start": sp, "ids": [i for i in ids if not self._sheet.placed[i].frozen],
-                              "labels": labels, "moved": False, "dx": 0.0, "dy": 0.0}
+                              "labels": labels, "moved": False, "dx": 0.0, "dy": 0.0, "axis": None,
+                              "toggle": it if multi else None}
                 return
+            self._rb_start = e.position().toPoint()          # рамка выбора: режим зависит от направления
         super().mousePressEvent(e)
 
     def mouseMoveEvent(self, e):
@@ -1385,15 +1418,36 @@ class Canvas(QGraphicsView):
             if not d["ids"]:
                 return
             d["moved"] = True
+            if e.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier):
+                if d["axis"] is None:                       # ось выбирается по первоначальному направлению движения
+                    d["axis"] = "h" if abs(dx) >= abs(dy) else "v"
+                if d["axis"] == "h":
+                    dy = 0.0
+                else:
+                    dx = 0.0
+            else:
+                d["axis"] = None
             dx, dy = self._snap_delta(d["ids"], dx, dy)
+            if d["axis"] == "h":
+                dy = 0.0
+            elif d["axis"] == "v":
+                dx = 0.0
             if not (e.modifiers() & Qt.AltModifier) and self.constrain_drag:
                 dx, dy = self._constrain_drag(d, dx, dy)
+                if d["axis"] == "h":
+                    dy = 0.0
+                elif d["axis"] == "v":
+                    dx = 0.0
             d["dx"], d["dy"] = dx, dy
             for i in d["ids"]:
                 self._sitems[i].setPos(dx, -dy)
                 lx, ly = d["labels"][i]
                 self._sitems[i].label.setPos(lx + dx, ly - dy)
             return
+        if self._rb_start is not None and (e.buttons() & Qt.LeftButton):
+            # как в Windows: слева направо — только целиком попавшие в рамку, справа налево — все, которых рамка касается
+            left_to_right = e.position().toPoint().x() >= self._rb_start.x()
+            self.setRubberBandSelectionMode(Qt.ContainsItemShape if left_to_right else Qt.IntersectsItemShape)
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):
@@ -1411,7 +1465,10 @@ class Canvas(QGraphicsView):
             if not d["ids"] and not d["moved"]:
                 self.edited.emit("Деталь заморожена: чтобы двигать, снимите заморозку (правая кнопка).")
             self._end_drag(True)
+            if not d["moved"] and d.get("toggle") is not None:
+                self._toggle_with_group(d["toggle"])
             return
+        self._rb_start = None
         super().mouseReleaseEvent(e)
 
     def mouseDoubleClickEvent(self, e):
@@ -1429,7 +1486,7 @@ class Canvas(QGraphicsView):
         k, mods = e.key(), e.modifiers()
         ctrl, shift = bool(mods & Qt.ControlModifier), bool(mods & Qt.ShiftModifier)
         if k == Qt.Key_Space:
-            self.rotate_selected(-90.0 if shift else 90.0)
+            self.rotate_selected(90.0 if shift else -90.0)       # Пробел — на 90° по часовой, Shift+Пробел — против
         elif k == Qt.Key_Escape:
             if self._pick_guide:
                 self._end_pick()

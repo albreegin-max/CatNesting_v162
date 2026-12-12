@@ -12,11 +12,11 @@ from PySide6.QtWidgets import (QSizePolicy, QToolButton, QApplication, QCheckBox
                                QFormLayout, QGroupBox, QHBoxLayout, QHeaderView,
                                QLabel, QListWidget, QListWidgetItem, QMainWindow,
                                QMessageBox, QProgressBar, QPushButton,
-                               QScrollArea, QSpinBox, QSplitter, QTableWidget,
+                               QScrollArea, QSpinBox, QSplitter, QStackedWidget, QTableWidget,
                                QTableWidgetItem, QTextEdit, QToolBar,
                                QVBoxLayout, QWidget)
 
-from .. import APP_NAME, __version__
+from .. import APP_NAME, BRAND, BRAND_CREDIT, BRAND_TAGLINE, __version__
 from ..core.materials import Library, Material, default_library
 from ..core.model import ImportOptions, blind_layers
 from ..core.project import Project, SheetSettings
@@ -232,9 +232,14 @@ def _dspin(lo, hi, val, dec=1, step=1.0, suffix=" мм"):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"{APP_NAME} {__version__}")
+        self.setWindowTitle(f"{BRAND} {__version__} — Нестинг")
         self.setWindowIcon(app_icon())
-        self.resize(1500, 900)
+        try:
+            ag = QApplication.primaryScreen().availableGeometry()
+            self.resize(min(1500, ag.width() - 40), min(900, ag.height() - 60))
+        except Exception:  # noqa: BLE001
+            self.resize(1400, 850)
+        self.setMinimumSize(900, 560)
         self.project = Project()
         self.entries: list = []
         self._file_rows: list = []                      # номера файлов проекта, показанных в списке текущей вкладки
@@ -274,6 +279,8 @@ class MainWindow(QMainWindow):
         self._ptabs_busy = False
         self._build_toolbar()
         split = QSplitter()
+        self.split = split
+        split.setChildrenCollapsible(False)
         split.setHandleWidth(12)
         split.setContentsMargins(12, 8, 12, 4)
         self.left = self._build_left()
@@ -284,8 +291,17 @@ class MainWindow(QMainWindow):
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
         split.setStretchFactor(2, 0)
-        split.setSizes([720, 650, 340])
-        self.setCentralWidget(split)
+        split.setSizes([700, 560, 330])
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._placeholder("Конструктор",
+                                               "Проектирование мебели: корпус, фасады, фурнитура, автоматический раскрой.\n"
+                                               "Раздел в разработке — пока здесь пусто."))
+        self.stack.addWidget(self._placeholder("Чертежи",
+                                               "Чертежи и карты: габариты, спецификации, карты сверловки, печать.\n"
+                                               "Раздел в разработке — пока здесь пусто."))
+        self.stack.addWidget(split)
+        self.stack.setCurrentIndex(2)
+        self.setCentralWidget(self.stack)
         # Принимает файлы всё окно; дочерние виджеты пропускают их наверх
         self.setAcceptDrops(True)
         for wdg in (self.canvas, self.canvas.viewport(), self.table, self.table.viewport(),
@@ -565,6 +581,22 @@ class MainWindow(QMainWindow):
         col = QVBoxLayout(wrap)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(0)
+        # --- разделы программы: Конструктор / Чертежи / Нестинг
+        self.maintabs = QTabBar()
+        self.maintabs.setObjectName("MainTabs")
+        self.maintabs.setExpanding(False)
+        self.maintabs.setDrawBase(False)
+        self.maintabs.setFocusPolicy(Qt.NoFocus)
+        for name in ("Конструктор", "Чертежи", "Нестинг"):
+            self.maintabs.addTab(name)
+        self.maintabs.setCurrentIndex(2)
+        self.maintabs.currentChanged.connect(lambda i: self.stack.setCurrentIndex(i))
+        mrow0 = QWidget()
+        ml0 = QHBoxLayout(mrow0)
+        ml0.setContentsMargins(10, 4, 10, 0)
+        ml0.addWidget(self.maintabs)
+        ml0.addStretch(1)
+        col.addWidget(mrow0)
         # --- проекты
         prow = QWidget()
         pl = QHBoxLayout(prow)
@@ -621,6 +653,20 @@ class MainWindow(QMainWindow):
         lay.addStretch(1)
         col.addWidget(row)
         return wrap
+
+    def _placeholder(self, title: str, text: str) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.addStretch(1)
+        h = QLabel(f"<h1>{title}</h1>")
+        h.setAlignment(Qt.AlignCenter)
+        t = QLabel(text)
+        t.setAlignment(Qt.AlignCenter)
+        t.setWordWrap(True)
+        lay.addWidget(h)
+        lay.addWidget(t)
+        lay.addStretch(2)
+        return w
 
     def _fit_menubar(self):
         self._mb.setFixedWidth(self._mb.sizeHint().width() + 14)
@@ -861,6 +907,19 @@ class MainWindow(QMainWindow):
         a.triggered.connect(lambda: self.canvas.clear_selection())
         m.addAction(a)
         m.addSeparator()
+        self.act_gap = QAction("Держать отступ на фрезу при перетаскивании", self)
+        self.act_gap.setCheckable(True)
+        try:
+            on = str(QSettings("CatNesting", "CatNesting").value("drag_gap", True)).lower() in ("1", "true", "yes")
+        except Exception:  # noqa: BLE001
+            on = True
+        self.act_gap.setChecked(on)
+        self.canvas.constrain_drag = on
+        self.act_gap.setToolTip("Включено: деталь нельзя придвинуть к соседям ближе зазора/диаметра фрезы.\n"
+                                "Выключено: двигать можно свободно, а детали, нарушающие зазор или наложенные, подсвечиваются красным.")
+        self.act_gap.toggled.connect(self._on_gap_toggle)
+        m.addAction(self.act_gap)
+        m.addSeparator()
         a = QAction("Снять текстуру со всех деталей (все материалы)", self)
         a.setToolTip("У всех деталей всех материалов выключается «Текст.»: их можно вращать на 90° свободно")
         a.triggered.connect(lambda: self.set_grain_all(False, True))
@@ -916,7 +975,7 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("Справка")
         a = QAction("О программе", self)
         a.triggered.connect(lambda: QMessageBox.information(
-            self, APP_NAME, f"{APP_NAME} {__version__}\n" + T("Раскладка деталей по реальным контурам.")))
+            self, BRAND, f"{BRAND} {__version__}\n{BRAND_TAGLINE}\n\n" + T("Раскладка деталей по реальным контурам.") + f"\n\n{BRAND_CREDIT}"))
         m.addAction(a)
 
     def _kit_toggled(self, on: bool):
@@ -985,7 +1044,7 @@ class MainWindow(QMainWindow):
         bl.setContentsMargins(0, 0, 0, 6)
         logo = QLabel()
         logo.setPixmap(app_icon().pixmap(40, 40))
-        name = QLabel(APP_NAME)
+        name = QLabel(BRAND)
         name.setObjectName("Brand")
         bl.addWidget(logo)
         bl.addWidget(name, 1)
@@ -1160,7 +1219,19 @@ class MainWindow(QMainWindow):
         lay.addLayout(row)
 
         self.lbl_parts = QLabel("<b>Позиции деталей</b>")
-        lay.addWidget(self.lbl_parts)
+        hrow = QHBoxLayout()
+        hrow.addWidget(self.lbl_parts, 1)
+        self.btn_wide = QToolButton()
+        self.btn_wide.setObjectName("GuideBtn")
+        self.btn_wide.setText("⇔ Шире")
+        self.btn_wide.setCheckable(True)
+        self.btn_wide.setCursor(Qt.PointingHandCursor)
+        self.btn_wide.setFocusPolicy(Qt.NoFocus)
+        self.btn_wide.setToolTip("Растянуть список деталей на большую часть окна (повторный щелчок — вернуть).\n"
+                                 "Границу между списком и листом можно также тянуть мышью.")
+        self.btn_wide.toggled.connect(self._toggle_wide)
+        hrow.addWidget(self.btn_wide)
+        lay.addLayout(hrow)
         self.table = QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels(["", "№", "Название / файл", "Кол-во", "Размер, мм", "Вращение", "Текст.", "Компл."])
         self.table.horizontalHeaderItem(COL_ROT).setToolTip("Разрешённые повороты детали при раскладке")
@@ -1175,23 +1246,27 @@ class MainWindow(QMainWindow):
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.ExtendedSelection)
         hh = self.table.horizontalHeader()
-        hh.setSectionResizeMode(QHeaderView.Interactive)             # ширину колонок можно тянуть мышью
-        hh.setSectionResizeMode(COL_NAME, QHeaderView.Stretch)      # название занимает всё свободное место
+        hh.setSectionResizeMode(QHeaderView.Interactive)             # каждую колонку можно тянуть, соседние не трогаются
         hh.setMinimumSectionSize(24)
-        hh.setSectionsMovable(True)                                  # колонки можно переставлять
+        hh.setSectionsMovable(False)                                 # случайное перетаскивание заголовков сбивало колонки
         hh.setSectionsClickable(True)
-        for col, cw in ((COL_ON, 34), (COL_NUM, 34), (COL_QTY, 132), (COL_SIZE, 104), (COL_ROT, 110), (COL_GRAIN, 52), (COL_KIT, 56)):
-            self.table.setColumnWidth(col, cw)
         hh.setStretchLastSection(False)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)   # не влезло — прокрутка, а не наползание колонок
+        self._col_min = {COL_ON: 30, COL_NUM: 30, COL_NAME: 90, COL_QTY: 150, COL_SIZE: 90, COL_ROT: 96,
+                         COL_GRAIN: 44, COL_KIT: 50}
+        defaults = {COL_ON: 34, COL_NUM: 34, COL_NAME: 130, COL_QTY: 150, COL_SIZE: 104, COL_ROT: 110, COL_GRAIN: 52,
+                    COL_KIT: 56}
+        for col, cw in defaults.items():
+            self.table.setColumnWidth(col, cw)
         try:
-            st = QSettings("CatNesting", "CatNesting").value("table_header")
-            if st:
-                hh.restoreState(st)
-                hh.setSectionResizeMode(COL_NAME, QHeaderView.Stretch)
+            raw = str(QSettings("CatNesting", "CatNesting").value("table_widths_v3", "") or "")
+            ws = [int(x) for x in raw.split(",") if x]
+            if len(ws) == 8:
+                for col, cw in enumerate(ws):
+                    self.table.setColumnWidth(col, max(cw, self._col_min[col]))
         except Exception:  # noqa: BLE001
             pass
-        hh.sectionResized.connect(self._save_header)
-        hh.sectionMoved.connect(self._save_header)
+        hh.sectionResized.connect(self._on_col_resized)
         hh.sectionClicked.connect(self._on_header_click)
         self.table.horizontalHeaderItem(COL_GRAIN).setToolTip(
             "У детали есть направление текстуры.\nКлик по заголовку — снять/включить у всех деталей этого материала.")
@@ -1271,13 +1346,17 @@ class MainWindow(QMainWindow):
         bar.addSpacing(8)
         bar.addWidget(QLabel("Вариант:"))
         self.cb_variant = QComboBox()
-        self.cb_variant.setMinimumWidth(260)
+        self.cb_variant.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_variant.setMinimumContentsLength(14)
         self.cb_variant.currentIndexChanged.connect(self._on_variant)
         bar.addWidget(self.cb_variant)
         bar.addWidget(QLabel("Лист:"))
         self.cb_sheet = QComboBox()
         self.cb_sheet.currentIndexChanged.connect(self._on_sheet)
         bar.addWidget(self.cb_sheet)
+        bar.addStretch(1)
+        lay.addLayout(bar)
+        bar = QHBoxLayout()
         bar.addStretch(1)
         for text, orient in (("╱ Линия по линии", "pick"), ("│ Верт.", "v"), ("─ Гориз.", "h")):
             gb = QToolButton()
@@ -1435,7 +1514,7 @@ class MainWindow(QMainWindow):
             cb.setMinimumContentsLength(9)
         for sp in (self.sp_w, self.sp_h, self.sp_count, self.sp_margin, self.sp_gap, self.sp_tool, self.sp_simp, self.sp_var,
                    self.sp_workers, self.join_tol, self.flat_tol):
-            sp.setMinimumWidth(70)
+            sp.setMinimumWidth(60)
         for fl in inner.findChildren(QFormLayout):
             fl.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
             fl.setVerticalSpacing(6)
@@ -1445,7 +1524,7 @@ class MainWindow(QMainWindow):
         sa.setObjectName("RightScroll")
         sa.setWidgetResizable(True)
         sa.setWidget(inner)
-        sa.setMinimumWidth(340)
+        sa.setMinimumWidth(300)
         sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         return sa
 
@@ -1908,7 +1987,7 @@ class MainWindow(QMainWindow):
 
     def _update_title(self):
         d = self.docs[self.cur_doc]
-        self.setWindowTitle(f"{APP_NAME} {__version__} — {d.name}")
+        self.setWindowTitle(f"{BRAND} {__version__} — {d.name}")
 
     def _new_doc(self, name: str, path: str | None, reuse: bool = False) -> Doc:
         """Новая вкладка проекта. reuse=True: если текущая вкладка пустая и безымянная — используется она."""
@@ -2210,9 +2289,35 @@ class MainWindow(QMainWindow):
         for n in [n for n in bl if n not in used]:
             del bl[n]
 
+    def _toggle_wide(self, on: bool):
+        sp = self.split
+        sizes = sp.sizes()
+        total = sum(sizes)
+        if on:
+            self._sizes_before = sizes
+            right = max(sizes[2], 300)
+            left = int(total * 0.62)
+            sp.setSizes([left, max(total - left - right, 200), right])
+            self.btn_wide.setText("⇔ Уже")
+        else:
+            sp.setSizes(getattr(self, "_sizes_before", None) or [700, 560, 330])
+            self.btn_wide.setText("⇔ Шире")
+
+    def _on_col_resized(self, col: int, old: int, new: int):
+        """Колонка не может стать уже своего содержимого (иначе «Кол-во/Авто» и другие ячейки наползают друг на друга)."""
+        mn = self._col_min.get(col, 24)
+        if new < mn:
+            hh = self.table.horizontalHeader()
+            hh.blockSignals(True)
+            self.table.setColumnWidth(col, mn)
+            hh.blockSignals(False)
+            self.table.horizontalHeader().viewport().update()
+        self._save_header()
+
     def _save_header(self, *_a):
         try:
-            QSettings("CatNesting", "CatNesting").setValue("table_header", self.table.horizontalHeader().saveState())
+            ws = [self.table.columnWidth(c) for c in range(self.table.columnCount())]
+            QSettings("CatNesting", "CatNesting").setValue("table_widths_v3", ",".join(str(w) for w in ws))
         except Exception:  # noqa: BLE001
             pass
 
@@ -2550,6 +2655,15 @@ class MainWindow(QMainWindow):
             if rows[0] in idx:
                 self.canvas.select_group(idx.index(rows[0]))
 
+    def _on_gap_toggle(self, on: bool):
+        self.canvas.constrain_drag = bool(on)
+        try:
+            QSettings("CatNesting", "CatNesting").setValue("drag_gap", bool(on))
+        except Exception:  # noqa: BLE001
+            pass
+        self.statusBar().showMessage("Отступ на фрезу при перетаскивании " + ("включён." if on else
+                                     "выключен: нарушения зазора подсвечиваются красным."))
+
     def _on_canvas_edit(self, msg: str):
         self.statusBar().showMessage(msg)
         v = self.cb_variant.currentIndex()
@@ -2641,25 +2755,34 @@ class MainWindow(QMainWindow):
             return None
         return chosen
 
-    def renest_around(self):
-        """Перераскладка материала, который показан: замороженные детали остаются на местах, детали с заблокированным
-        вращением сохраняют угол (но могут сдвигаться), остальное раскладывается заново."""
-        v = self.cb_variant.currentIndex()
-        if self._busy or v < 0 or v >= len(self.results):
-            return
-        res = self.results[v]
-        gl = self._groups_of(self.view_mat)
+    def _pins_of(self, name: str, gl: list):
+        """Замороженные и с заблокированным вращением детали материала из его текущей раскладки: при запуске раскроя
+        замороженные остаются на своих местах, пока заморозка не снята."""
+        res = self.mresults.get(name) or []
+        v = self.mvariant.get(name, 0)
+        if not res:
+            return None, None
+        res = res[v if 0 <= v < len(res) else 0]
         fixed, locked = [], []
         for k, sh in enumerate(res.sheets):
             for p in sh.placed:
                 if p.group_index >= len(gl) or p.group is not gl[p.group_index]:
+                    continue
+                if not (p.group.enabled and p.group.qty > 0):
                     continue
                 if p.frozen:
                     fixed.append(dict(gi=p.group_index, sheet=k, matrix=p.matrix.copy(), angle=p.angle, flip=p.flip,
                                       lock_rot=p.lock_rot, gid=p.gid))
                 elif p.lock_rot:
                     locked.append(dict(gi=p.group_index, angle=p.angle, flip=p.flip, gid=p.gid))
-        self._run_nesting(fixed, locked, only={self.cur_mat})
+        return fixed or None, locked or None
+
+    def renest_around(self):
+        """Перераскладка показанного материала: замороженные остаются на местах, с заблокированным вращением —
+        сохраняют угол, остальное раскладывается заново."""
+        if self._busy or not self.results:
+            return
+        self._run_nesting(only={self.cur_mat})
 
     def _run_nesting(self, fixed=None, locked=None, only: set | None = None):
         """Раскладка по материалам: для каждого материала со включёнными деталями — своё задание со своим листом."""
@@ -2671,6 +2794,7 @@ class MainWindow(QMainWindow):
             g.material = self._mat_of(g)
         base = self._settings()
         jobs = []
+        self._pinned = 0
         for name in self.tabs:
             if only is not None and name not in only:
                 continue
@@ -2684,7 +2808,9 @@ class MainWindow(QMainWindow):
                 return
             bl = {n: dict(b) for n, b in self.project.blocks.items()
                   if any(g.block == n and g.enabled for g in gl)}
-            jobs.append(dict(name=name, groups=gl, settings=st, fixed=fixed or None, locked=locked or None,
+            fx, lk = self._pins_of(name, gl) if fixed is None else (fixed or None, locked or None)
+            self._pinned = getattr(self, "_pinned", 0) + (len(fx) if fx else 0)
+            jobs.append(dict(name=name, groups=gl, settings=st, fixed=fx, locked=lk,
                              blocks=bl, share=self.project.parts_share))
         if not jobs:
             QMessageBox.information(self, "Раскладка", self.tx("no_parts"))
@@ -2744,6 +2870,8 @@ class MainWindow(QMainWindow):
                 extra += " " + T("Автоподбор") + ": " + "; ".join(parts)[:200] + "."
         if ks:
             extra = " " + T("Комплектов") + ": " + ", ".join(f"{n}: {k}" if len(ks) > 1 else str(k) for n, k in ks.items()) + "."
+        if getattr(self, "_pinned", 0):
+            extra += " " + T("Заморожено и оставлено на местах:") + f" {self._pinned}."
         self.statusBar().showMessage(self.tx("status_done") + extra)
 
     def _clear_results(self):
